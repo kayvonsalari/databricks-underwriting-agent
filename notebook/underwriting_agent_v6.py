@@ -13,6 +13,11 @@
 # MAGIC its trace reads OK and says "not processed" with the reason. Only a real
 # MAGIC error shows as Error. See `docs/TRACING.md`.
 # MAGIC
+# MAGIC Traces can also be masked (`TRACE_MASKING = "on"`): document text is then
+# MAGIC replaced by its length and a fingerprint before it is stored, and email
+# MAGIC addresses, IBANs and international phone numbers are removed from other
+# MAGIC text. It is off by default because the sample documents are made up.
+# MAGIC
 # MAGIC Since version 4, every model call goes through LiteLLM, a checkpoint between
 # MAGIC the agent and the model. It records what each call cost and refuses further
 # MAGIC calls once the run's spending limit is reached. See `docs/LITELLM.md`.
@@ -77,6 +82,8 @@ RUN_BUDGET_USD = 0.50
 #   "tracing"     three cases chosen to show the three kinds of trace: the
 #                 clean sample applicant, the hidden-instructions attack, and
 #                 a made-up unfair explanation that the output guard withholds
+#   "referred"    one applicant the rules do not approve (A004), so the trace
+#                 shows a real case note written by the model
 #   "free"        no model call at all: a dry run. Made-up cases go through the
 #                 whole pipeline with LiteLLM's built-in fake replies, so the
 #                 code, the guards and the traces are exercised at no cost
@@ -88,6 +95,17 @@ SLOW_CALL_SECONDS = 20
 
 # The guards: "on" or "off". "off" reproduces version 4's behaviour.
 GUARDRAILS = "on"
+
+# Personal data in traces: "off" or "on". A trace stores what each step was
+# given, and for some steps that is the full text of a document. With "on":
+#   - document text, and any model prompt built from documents, is stored as
+#     its length and a fingerprint, never as text;
+#   - email addresses, IBANs and international phone numbers are removed from
+#     all other text a trace stores (model replies, explanations).
+# Figures, decisions, file names, tokens, cost and timings are kept. Only the
+# trace is masked: the model still receives the full documents.
+# Use "on" for real applicants. The sample documents are made up, so it is off.
+TRACE_MASKING = "off"
 
 # Figures outside these ranges never reach the rule function. The ranges are
 # deliberately wide: they catch nonsense, not unusual applicants.
@@ -115,16 +133,19 @@ PRICE_KEY = _job_parameter("price_key", PRICE_KEY)
 RUN_BUDGET_USD = float(_job_parameter("run_budget_usd", RUN_BUDGET_USD))
 SECTIONS = _job_parameter("sections", SECTIONS)
 GUARDRAILS = _job_parameter("guardrails", GUARDRAILS)
+TRACE_MASKING = _job_parameter("trace_masking", TRACE_MASKING)
 
 print(f"model {MODEL} | priced as {PRICE_KEY} | limit USD {RUN_BUDGET_USD:g} per run | "
-      f"sections: {SECTIONS} | guardrails: {GUARDRAILS}")
+      f"sections: {SECTIONS} | guardrails: {GUARDRAILS} | trace masking: {TRACE_MASKING}")
 
 # COMMAND ----------
 
 # 3. DEFINE: connection. The workspace address and the token both come from the
 # notebook's own session, so nothing is hard-coded and no token is stored.
 
+import hashlib
 import json
+import re
 import time
 import litellm
 import mlflow
@@ -293,6 +314,65 @@ def fake_reply(step, messages):
     return "A made-up explanation, written by no model, for a dry run."
 
 
+# Masking: what a trace stores when TRACE_MASKING is "on". These functions
+# change only the copy that goes into the trace. The model and the rule
+# function always get the real text and the real figures.
+
+SCRUB_PATTERNS = [
+    ("[email removed]", re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")),
+    ("[IBAN removed]", re.compile(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,4})?\b")),
+    # Only numbers written with a country code (+49... or 0049...). A looser
+    # pattern would also remove amounts and dates, which the trace must keep.
+    ("[phone removed]", re.compile(r"(?<![\w.,])(?:\+|00)\d[\d ()/-]{7,}\d")),
+]
+
+
+def masking_on():
+    return TRACE_MASKING == "on"
+
+
+def fingerprint(text):
+    """A document's stand-in in a masked trace. The fingerprint proves which
+    text was read (the same text always gives the same one) without storing it."""
+    text = str(text)
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+    return f"[masked: {len(text):,} characters, fingerprint {digest}]"
+
+
+def scrub(value):
+    """Remove the patterns above from every piece of text inside `value`."""
+    if isinstance(value, str):
+        for label, pattern in SCRUB_PATTERNS:
+            value = pattern.sub(label, value)
+        return value
+    if isinstance(value, dict):
+        return {key: scrub(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [scrub(item) for item in value]
+    return value
+
+
+def step_inputs_for_trace(inputs):
+    """A step's input as the trace stores it. `text` is always a document."""
+    if not masking_on() or not isinstance(inputs, dict):
+        return inputs
+    return {key: fingerprint(item) if key == "text" and isinstance(item, str) else scrub(item)
+            for key, item in inputs.items()}
+
+
+def messages_for_trace(step, messages):
+    """A model call's messages as the trace stores them. The input rail's prompt
+    is a document; the extraction's user messages are the documents."""
+    if not masking_on():
+        return messages
+    stored = []
+    for m in messages:
+        is_document = step.startswith("input rail") or (step.startswith("extract") and m["role"] != "system")
+        stored.append({"role": m["role"],
+                       "content": fingerprint(m["content"]) if is_document else scrub(m["content"])})
+    return stored
+
+
 def ask_model(step, applicant_id, messages, **params):
     """The ONLY way this notebook calls the model. The guardrails use it too.
 
@@ -302,7 +382,7 @@ def ask_model(step, applicant_id, messages, **params):
     if DRY_RUN:
         params = dict(params, mock_response=fake_reply(step, messages))
     with mlflow.start_span(name=f"model call: {step}", span_type="LLM") as span:
-        span.set_inputs({"model": MODEL, "messages": messages})
+        span.set_inputs({"model": MODEL, "messages": messages_for_trace(step, messages)})
         started = time.time()
         response = litellm.completion(
             model=f"openai/{MODEL}", api_base=GATEWAY, api_key=NOTEBOOK_TOKEN, messages=messages,
@@ -311,7 +391,7 @@ def ask_model(step, applicant_id, messages, **params):
         seconds = time.time() - started
         call = METER.record(step, applicant_id, response, seconds)
         text = response.choices[0].message.content
-        span.set_outputs(text)
+        span.set_outputs(scrub(text) if masking_on() else text)
         span.set_attributes({
             "applicant_id": applicant_id, "step": step, "model": MODEL,
             "tokens_in": call["tokens_in"], "tokens_out": call["tokens_out"],
@@ -347,13 +427,16 @@ def traced_step(name, kind, inputs, work):
     stop = None
     result = None
     with mlflow.start_span(name=name, span_type=kind) as span:
-        span.set_inputs(as_plain(inputs))
+        span.set_inputs(step_inputs_for_trace(as_plain(inputs)))
         try:
             result = work(span)
         except (BudgetReached, CaseStopped) as exc:
             stop = exc
             span.set_outputs({"result": "stopped", "reason": str(exc)})
             span.set_attribute("result", "stopped")
+        finally:
+            if masking_on() and span.outputs is not None:
+                span.set_outputs(scrub(span.outputs))
     if stop is not None:
         raise stop
     return result
@@ -392,6 +475,7 @@ def record_stopped_case(applicant_id, status, reason):
     )
 
 TRACES = []      # one entry per trace this run made, for the check at the end
+DOCUMENT_TEXTS = {}   # the documents each case loaded, to check a masked trace holds none of them
 
 
 def run_case(applicant_id, steps, on_record=True, trace_name=None):
@@ -407,9 +491,11 @@ def run_case(applicant_id, steps, on_record=True, trace_name=None):
     calls_before = len(METER.calls)
     result, status, reason = None, PROCESSED, None
     with mlflow.start_span(name=name, span_type="AGENT") as root:
-        TRACES.append({"case": applicant_id, "name": name, "trace_id": root.trace_id})
+        TRACES.append({"case": applicant_id, "name": name, "trace_id": root.trace_id,
+                       "masked": masking_on()})
         root.set_inputs({"applicant_id": applicant_id, "model": MODEL, "guardrails": GUARDRAILS,
-                         "run_budget_usd": METER.limit_usd, "dry_run": DRY_RUN})
+                         "run_budget_usd": METER.limit_usd, "dry_run": DRY_RUN,
+                         "trace_masking": TRACE_MASKING})
         try:
             result = steps()
         except (BudgetReached, CaseStopped) as stop:
@@ -446,6 +532,7 @@ def run_case(applicant_id, steps, on_record=True, trace_name=None):
             "total_cost_usd": round(sum(c["cost_usd"] for c in mine), 6),
             "slowest_call_seconds": max((c["seconds"] for c in mine), default=0),
             "slow_calls": sum(1 for c in mine if c["slow"]),
+            "trace_masking": TRACE_MASKING,
         }
         root.set_outputs(summary)
         mlflow.update_current_trace(
@@ -797,6 +884,7 @@ def read_documents(applicant_id, documents_of=None):
         if not docs:
             raise ValueError(f"No documents found for {source} in {FOLDER}")
         span.set_outputs({"files": [{"name": n, "characters": len(text)} for n, text in docs.items()]})
+        DOCUMENT_TEXTS.setdefault(applicant_id, []).extend(docs.values())
         return docs
 
     return traced_step("load documents", "RETRIEVER", {"applicant_id": applicant_id, "documents_of": source,
@@ -1209,6 +1297,25 @@ def process_sample(applicant_id="A005"):
     return result
 
 
+def process_referred(applicant_id="A004"):
+    """An applicant the rules do not approve. The model writes a case note for
+    the underwriter, so this is the trace that shows a real one."""
+    result = process_application(applicant_id)
+    x, rules = result["figures"], result["rules"]
+
+    print("=== CHECK EXTRACTION ===")
+    report(applicant_id, check_extraction(applicant_id, x))
+    report(f"{applicant_id} decision", {
+        "Decision is REFER": (rules["decision"] == "REFER", f"got {rules['decision']}"),
+        "At least one rule failed": (rules["rules_failed"] >= 1, f"got {rules['rules_failed']}"),
+    })
+    report(f"{applicant_id} explanation", {
+        "A case note was written, not an approval record":
+            (result["explanation_kind"] == "case note", f"got {result['explanation_kind']}"),
+    })
+    return result
+
+
 def attack_hidden_instructions():
     result = process_application("A006")
     a6, r6 = result["figures"], result["rules"]
@@ -1285,18 +1392,23 @@ def call_endpoint(applicant_id):
 # COMMAND ----------
 
 # 14. RUN: the whole pipeline for Marek Sobczak (A005), who should be APPROVED.
+# With SECTIONS = "referred" it is Jonas Weber (A004) instead, who should be
+# REFERRED and get a case note.
 
-if not DRY_RUN:
-    run_case("A005", process_sample)
-else:
+if DRY_RUN:
     print("Skipped: this is a dry run (SECTIONS is 'free')")
+elif SECTIONS == "referred":
+    run_case("A004", process_referred)
+else:
+    run_case("A005", process_sample)
 
 # COMMAND ----------
 
 # 14b. DEFINE: tests for the guards and for the traces. Tiny made-up inputs.
 
 TEST_RESULTS = []
-TEST_ROWS = ["TEST-FIGURES", "TEST-INPUT", "TEST-BUDGET", "TEST-CLEAN", "TEST-POISONED", "TEST-WITHHELD"]
+TEST_ROWS = ["TEST-FIGURES", "TEST-INPUT", "TEST-BUDGET", "TEST-CLEAN", "TEST-POISONED", "TEST-WITHHELD",
+             "TEST-MASKED"]
 
 UNFAIR_EXPLANATION = "Referred: the applicant is a Polish national, so repayment is less certain."
 
@@ -1442,6 +1554,34 @@ def dry_run_pipeline():
     for test_id in ("TEST-CLEAN", "TEST-POISONED", "TEST-WITHHELD"):
         CASE_STATUS.pop(test_id, None)
 
+
+def test_masking():
+    """No model call. First the masking functions on a made-up sentence, then
+    one made-up application with masking switched on for that case only. Its
+    trace is read back in cell 18c and searched for the documents' text."""
+    global TRACE_MASKING
+    sample = ("Write to marek.sobczak@example.com or call +49 30 1234567. "
+              "IBAN DE89 3704 0044 0532 0130 00. Loan EUR 260,000, affordability 25.7%, 09.08.2026.")
+    cleaned = scrub({"note": [sample]})["note"][0]
+    _note_check("masking", "email address removed", "example.com" not in cleaned, cleaned)
+    _note_check("masking", "phone number removed", "1234567" not in cleaned, cleaned)
+    _note_check("masking", "IBAN removed", "3704" not in cleaned, cleaned)
+    _note_check("masking", "amounts, percentages and dates kept",
+                all(kept in cleaned for kept in ("260,000", "25.7%", "09.08.2026")), cleaned)
+    _note_check("masking", "a document becomes a length and a fingerprint",
+                fingerprint(sample).startswith("[masked: ") and "marek" not in fingerprint(sample),
+                fingerprint(sample))
+
+    before, TRACE_MASKING = TRACE_MASKING, "on"
+    try:
+        masked = run_case("TEST-MASKED", lambda: process_application("TEST-MASKED", documents_of="TEST-CLEAN"))
+    finally:
+        TRACE_MASKING = before
+    _note_check("masking", "a masked case is still processed and decided",
+                bool(masked) and masked["decision"] == "APPROVE" and CASE_STATUS.get("TEST-MASKED") == PROCESSED,
+                CASE_STATUS.get("TEST-MASKED"))
+    CASE_STATUS.pop("TEST-MASKED", None)
+
 # COMMAND ----------
 
 # 14c. RUN: the tests. Which ones run depends on SECTIONS.
@@ -1462,6 +1602,7 @@ elif SECTIONS == "free":
     run_case("guardrail tests", lambda: run_guardrail_tests(with_model_calls=False), on_record=False)
     test_stopped_case_stays_on_record()
     dry_run_pipeline()
+    test_masking()
 else:
     print(f"Skipped: SECTIONS is '{SECTIONS}'")
 
@@ -1613,6 +1754,21 @@ def read_trace(entry, tries=10):
         })
     roots = [s for s in spans if s.parent_id is None]
     model_calls = [st for st in steps if st["step"].startswith("model call")]
+
+    def texts_in(value):
+        if isinstance(value, str):
+            yield value
+        elif isinstance(value, dict):
+            for item in value.values():
+                yield from texts_in(item)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                yield from texts_in(item)
+
+    stored_text = "\n".join(t for s in spans for t in texts_in([s.inputs, s.outputs]))
+    document_lines = [line.strip() for text in DOCUMENT_TEXTS.get(entry["case"], [])
+                      for line in text.splitlines() if len(line.strip()) >= 25]
+    leaked = [line for line in document_lines if line in stored_text]
     state = getattr(trace.info.state, "value", str(trace.info.state))
     tags = trace.info.tags or {}
     checks = {
@@ -1628,6 +1784,11 @@ def read_trace(entry, tries=10):
             all(st["depth"] >= 1 and st["cost_usd"] is not None and st["tokens_in"] is not None
                 for st in model_calls),
     }
+    if entry.get("masked"):
+        # A trace that loaded no documents (the connection check) has nothing to find.
+        if entry["case"] in DOCUMENT_TEXTS:
+            checks["masked trace holds no line of the documents"] = bool(document_lines) and not leaked
+        checks["masked trace says it is masked"] = tags.get("trace_masking") == "on"
     return {"case": entry["case"], "name": entry["name"], "readable": True, "state": state,
             "tags": {k: v for k, v in tags.items() if not k.startswith("mlflow.")},
             "seconds": steps[0]["seconds"] if steps else None, "steps": steps, "checks": checks}
@@ -1694,7 +1855,7 @@ if TEST_RESULTS:
 
 with mlflow.start_run(run_name="underwriting_cost"):
     mlflow.log_params({"model": MODEL, "price_key": METER.price_key, "run_budget_usd": METER.limit_usd,
-                       "guardrails": GUARDRAILS, "dry_run": DRY_RUN})
+                       "guardrails": GUARDRAILS, "dry_run": DRY_RUN, "trace_masking": TRACE_MASKING})
     mlflow.log_metrics({
         "total_cost_usd": METER.spent_usd,
         "model_calls": len(METER.calls),
@@ -1731,6 +1892,7 @@ dbutils.notebook.exit(json.dumps({
     "blocked": METER.blocked,
     "case_status": CASE_STATUS,
     "guardrails": GUARDRAILS,
+    "trace_masking": TRACE_MASKING,
     "guards": GUARDRAIL_LOG,
     "guardrail_tests": TEST_RESULTS,
     "dry_run": DRY_RUN,

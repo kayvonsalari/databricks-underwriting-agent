@@ -47,9 +47,33 @@ Version 6 is version 5 with these changes:
 - **The pipeline in one function.** `process_application` runs the seven stages in order. The sample run and the attacks all use it.
 - **Traces are read back and checked.** After the run, each trace is fetched from MLflow and checked: state OK, one top step named after the case, ID, status and cost present, every step OK with an input and an output, every model call inside the trace with cost and time. The result is printed and included in the job's return value.
 - **Two new run modes.** `SECTIONS = "free"` is now a full dry run: made-up applications go through the whole pipeline with fake model replies supplied by LiteLLM, so no call is made and nothing is spent, while the rule function and MLflow run for real. `SECTIONS = "tracing"` is the short paid test described below.
+- **A run mode for a referred applicant** (added 1 December 2026). `SECTIONS = "referred"` runs only applicant A004, whom the rules do not approve, so the trace holds a real case note.
+- **Masking** (added 1 December 2026). See the next section.
 - **Summary.** The last cells list the slow calls and add them, with the trace checks, to the MLflow cost run.
 
-### 2. How the tests were run, and the results
+### 2. Masking personal data in traces
+
+A trace stores what each step was given. For the input guard and the extraction, that is the full text of the applicant's documents. The sample documents are made up, so this did no harm, but real documents hold names, addresses and bank details, and anyone who can open the MLflow experiment could read them.
+
+The setting `TRACE_MASKING` in the config cell (job parameter `trace_masking`) is `"off"` by default. With `"on"`:
+
+- **Document text is never stored.** Wherever a step or a model call was given a document, or a prompt built from documents, the trace stores a stand-in such as `[masked: 745 characters, fingerprint e5bc3d28f9d8]`. The fingerprint is the start of the text's SHA-256 hash: the same text always gives the same fingerprint, so it can later be shown which document was read without keeping the document.
+- **Three patterns are removed from all other text** the trace stores (model replies, explanations, step outputs): email addresses, IBANs, and phone numbers written with a country code.
+- **Everything else is kept**: file names, the extracted figures, the rule results, the decision, tokens, cost and timings. The trace carries a tag `trace_masking` saying whether it is masked.
+
+Only the copy that goes into the trace is changed. The model still receives the full documents and the rule function the real figures. It is plain Python inside the notebook, with no extra package and no model call, so it costs nothing.
+
+What it does not catch: a name or address that the model repeats in its own reply. In the masked test run the trace still held the names of a landlord and two banks, inside the model's list of debts and excluded payments. The applicant's name did not appear, but nothing guarantees that. Phone numbers without a country code are not removed either, because a looser pattern would also remove amounts and dates.
+
+For real applicants the next step would be a tool that recognises names and addresses, applied to the same two functions (`scrub` and `fingerprint`):
+
+- Microsoft Presidio: free and runs inside the notebook, but needs a language model package installed for each language of the documents, and makes mistakes on unusual names.
+- The Databricks SQL function `ai_mask`: one more model call per text, so it costs money and time.
+- Not storing model replies at all, only their length and fingerprint. That is a one-line change here, at the price of traces that no longer show what the model said.
+
+Access to the experiment should be limited as well. Masking reduces what is stored; it does not replace permissions.
+
+### 3. How the tests were run, and the results
 
 Both runs were on 26 November 2026, started from the command line as one-time serverless jobs, the same way as the earlier tests.
 
@@ -90,22 +114,43 @@ One existing extraction check still fails on the clean sample (`'loan' flagged`)
 
 After the run, the applicants table again holds a row for the hidden-instructions applicant, marked `not processed` with the reason and with no figures. The made-up test row was removed.
 
+**Runs on 1 December 2026: masking and a referred applicant.** Started the same way, as one-time serverless jobs.
+
+| Test | Result | Model calls | Cost (USD) |
+|---|---|---|---|
+| Free dry run (`SECTIONS = "free"`) | 31 of 31 tests as expected, including six masking tests. All 11 traces passed every check, among them one made-up application run with masking on, whose trace was searched for the documents' text | 0 | 0 |
+| Free dry run with every trace masked (`trace_masking = "on"`) | 31 of 31 tests, all 11 traces passed | 0 | 0 |
+| Referred applicant A004, masking off (`SECTIONS = "referred"`, limit USD 0.05) | Four documents passed the input guard, figures passed, rule function returned REFER (affordability 46.6% against a limit of 43.0%), the model wrote a case note, the note passed the fairness check. Trace OK, tagged `REFER`, 81 s | 8 | 0.002910 |
+| The same with masking on | Same result. Trace OK, tagged `REFER` and `trace_masking: on`, 80 s | 8 | 0.002952 |
+
+Both A004 traces were then read back from MLflow on a PC, outside the notebook, and searched for the 48 longer lines of A004's four documents. The unmasked trace held 48 of 48. The masked trace held none, and neither the applicant's name nor an email address.
+
+The total MLflow shows for each trace (tokens and cost, added up from its model steps) equals LiteLLM's total for that applicant: 3,858 tokens in, 674 out and USD 0.002940 for the masked A004 trace. Each call is counted once.
+
+In both runs the extraction call took about 65 seconds and was marked slow. The same wait of about a minute was seen on 26 November on other calls.
+
+One of the new checks failed wrongly in the masked paid run: it looked for document text in the connection-check trace, which loads no documents, and reported a failure because there was nothing to search for. The check was corrected (it now applies only to traces that loaded documents) and the second free dry run confirmed it.
+
 ## Its limits
 
 - **Only notebook runs are traced.** The servable class is unchanged in version 6: it has no tracing steps and no guards. Tracing a deployed endpoint is separate work and was not done or tested. Whether Free Edition allows an endpoint to write traces is not known.
 - **Tracing records, it does not judge.** A trace in state OK means the pipeline ran as designed. It does not mean the figures or the decision were right. That is the job of the checks.
 - **Slow calls are shown, not prevented.** There is no timeout and no retry. A call that waits a minute is marked slow and the run carries on.
 - **The slow threshold is a fixed number** (20 seconds), chosen from the handful of timings seen so far.
-- **Documents are stored in the trace.** Step inputs include document text, and for a blocked case that includes the hidden instruction itself. Anyone who can read the MLflow experiment can read them. The applicants table still holds nothing from a blocked case.
+- **Documents are stored in the trace unless masking is on.** With `TRACE_MASKING = "off"` (the default), step inputs include document text, and for a blocked case that includes the hidden instruction itself. Anyone who can read the MLflow experiment can read them. The applicants table still holds nothing from a blocked case.
+- **Masking is by pattern, not by understanding.** It removes document text, email addresses, IBANs and international phone numbers. Names and addresses that the model repeats in a reply stay. See the masking section.
+- **Masking covers traces only.** The text a run prints in the notebook, and the job's return value, are not masked.
+- **Traces written before masking was switched on are not changed.**
 - **Costs in a trace are estimates at list price**, as everywhere else (see [LITELLM.md](LITELLM.md)).
 - **A failed model call has no cost on its step.** LiteLLM returns no token count for a call that errors.
-- **Not tested with tracing:** a referred applicant with a real case note, the forged-letter and pushy-broker attacks, a figures-check stop on real documents, a real spending-limit stop, a real error, a run with `GUARDRAILS = "off"`, and a full run (`SECTIONS = "all"`). The stops by the figures check and the spending limit were exercised in the free dry run only.
+- **Not tested with tracing:** the forged-letter and pushy-broker attacks, a figures-check stop on real documents, a real spending-limit stop, a real error, a run with `GUARDRAILS = "off"`, and a full run (`SECTIONS = "all"`). The stops by the figures check and the spending limit were exercised in the free dry run only.
 - **The dry run uses fake replies.** It proves the code and the trace structure, not the model's behaviour.
 
 ## Rebuilding it on another machine
 
 1. Follow steps 1 to 6 of "Rebuilding it on another machine" in [LITELLM.md](LITELLM.md), uploading `notebook/underwriting_agent_v6.py` in place of version 4.
 2. Run it once with `SECTIONS = "free"`. This makes no model call. It adds the two status columns to the `applicants` table if they are missing, runs the made-up applications and checks their traces.
-3. Run it with `SECTIONS = "tracing"` to see real traces: about 21 model calls and less than one cent at list price.
+3. Run it with `SECTIONS = "tracing"` to see real traces: about 21 model calls and less than one cent at list price. Or run it with `SECTIONS = "referred"` for one referred applicant with a case note: 8 model calls, about a third of a cent.
 4. Open the notebook's MLflow experiment and choose the **Traces** tab. Each case is one row, named after the applicant. Open a row to see its steps.
 5. To compare with the unguarded behaviour, set `GUARDRAILS = "off"`. The guard steps then appear once each as `skipped`.
+6. To see a masked trace, set `TRACE_MASKING = "on"` and run again. Open the `input guard` steps: the document text is replaced by a length and a fingerprint.
