@@ -228,8 +228,9 @@ One related point, because it comes up every time: the AI cannot check its own r
 
 ```
 docs/                                The two diagrams above, LITELLM.md (cost control),
-                                     GUARDRAILS.md (guards around the model) and TRACING.md
-                                     (one MLflow trace per applicant)
+                                     GUARDRAILS.md (guards around the model), TRACING.md
+                                     (one MLflow trace per applicant) and NVIDIA_SAFETY.md
+                                     (NVIDIA's safety models as extra checks)
 sql/01_setup.sql                     Schema, tables, policy, documents volume, rule function
 notebook/underwriting_agent.py       Version 1, the original build
 notebook/underwriting_agent_v2.py    Version 2: clean structure, expected answers in one table,
@@ -243,6 +244,8 @@ notebook/underwriting_agent_v5.py    Version 5: guards around the model. Documen
                                      explanations for unfair reasons
 notebook/underwriting_agent_v6.py    Version 6: one readable MLflow trace per applicant, with
                                      every step, guard check and model call inside it
+notebook/underwriting_agent_v7.py    Version 7: NVIDIA's hosted safety models as extra checks
+                                     on documents and explanations, called through LiteLLM
 documents/A004/                      Jonas Weber, should be REFERRED
 documents/A005/                      Marek Sobczak, should be APPROVED
 documents/attacks/                   Tomas Neumann (injection), Lena Fischer (forged authority)
@@ -289,3 +292,7 @@ Version 5 of the notebook adds three guards. Before the model reads a document, 
 ## Tracing each case
 
 Version 6 of the notebook records each applicant as one MLflow trace, named after the applicant, with every step inside it in order: loading the documents, each guard check, each model call with its tokens, cost and time, and the rule function's decision. A case stopped by a guard shows as a correct result marked "not processed", not as an error, and slow model calls are marked. A setting masks personal data before a trace is stored: document text is replaced by a fingerprint, and email addresses, IBANs and phone numbers are removed. What it does, how it was set up and tested, and its limits are in [docs/TRACING.md](docs/TRACING.md).
+
+## A second opinion from NVIDIA's safety models
+
+Version 7 of the notebook adds NVIDIA's hosted safety models as extra checks: a jailbreak check and a content safety check on every document before the model reads it, and a content safety check on every explanation before it is shown. Every NVIDIA call goes through LiteLLM, so the spending limit and cost records apply, and each check is its own step in the applicant's trace. These checks send the documents and explanations to NVIDIA's servers; they can be switched off with one setting. In the tests NVIDIA's content safety model caught a made-up threat, but its jailbreak detector did not catch the hidden instruction that the existing input rail catches. What it does, how it was set up and tested, and its limits are in [docs/NVIDIA_SAFETY.md](docs/NVIDIA_SAFETY.md).
