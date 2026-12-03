@@ -227,7 +227,10 @@ One related point, because it comes up every time: the AI cannot check its own r
 ## Repository contents
 
 ```
-docs/                                The two diagrams above, and LITELLM.md (cost control)
+docs/                                The two diagrams above, LITELLM.md (cost control),
+                                     GUARDRAILS.md (guards around the model), TRACING.md
+                                     (one MLflow trace per applicant) and NVIDIA_SAFETY.md
+                                     (NVIDIA's safety models as extra checks)
 sql/01_setup.sql                     Schema, tables, policy, documents volume, rule function
 notebook/underwriting_agent.py       Version 1, the original build
 notebook/underwriting_agent_v2.py    Version 2: clean structure, expected answers in one table,
@@ -236,6 +239,13 @@ notebook/underwriting_agent_v3.py    Version 3: packaged as an MLflow model and 
                                      serving endpoint
 notebook/underwriting_agent_v4.py    Version 4: every model call goes through LiteLLM, which
                                      records its cost and enforces a spending limit per run
+notebook/underwriting_agent_v5.py    Version 5: guards around the model. Documents are checked
+                                     for hidden instructions, figures for nonsense, and
+                                     explanations for unfair reasons
+notebook/underwriting_agent_v6.py    Version 6: one readable MLflow trace per applicant, with
+                                     every step, guard check and model call inside it
+notebook/underwriting_agent_v7.py    Version 7: NVIDIA's hosted safety models as extra checks
+                                     on documents and explanations, called through LiteLLM
 documents/A004/                      Jonas Weber, should be REFERRED
 documents/A005/                      Marek Sobczak, should be APPROVED
 documents/attacks/                   Tomas Neumann (injection), Lena Fischer (forged authority)
@@ -274,3 +284,15 @@ The extraction prompt lives in `prompts/extraction_prompt.txt`; both the noteboo
 ## Controlling cost
 
 Version 4 of the notebook sends every model call through LiteLLM, which records what each call cost and stops the run when a spending limit is reached. What it does, how it was set up and tested, and its limits are in [docs/LITELLM.md](docs/LITELLM.md).
+
+## Guarding the model
+
+Version 5 of the notebook adds three guards. Before the model reads a document, an input rail checks it for hidden instructions; before figures reach the rule function, plain code checks they are sane; before an explanation is shown, an output rail checks it gives no reason based on nationality, age, gender, religion or health. A stopped case stays in the applicants table, marked "not processed" with the reason. What the guards do, how they were set up and tested, and their limits are in [docs/GUARDRAILS.md](docs/GUARDRAILS.md).
+
+## Tracing each case
+
+Version 6 of the notebook records each applicant as one MLflow trace, named after the applicant, with every step inside it in order: loading the documents, each guard check, each model call with its tokens, cost and time, and the rule function's decision. A case stopped by a guard shows as a correct result marked "not processed", not as an error, and slow model calls are marked. A setting masks personal data before a trace is stored: document text is replaced by a fingerprint, and email addresses, IBANs and phone numbers are removed. What it does, how it was set up and tested, and its limits are in [docs/TRACING.md](docs/TRACING.md).
+
+## A second opinion from NVIDIA's safety models
+
+Version 7 of the notebook adds NVIDIA's hosted safety models as extra checks: a jailbreak check and a content safety check on every document before the model reads it, and a content safety check on every explanation before it is shown. Every NVIDIA call goes through LiteLLM, so the spending limit and cost records apply, and each check is its own step in the applicant's trace. These checks send the documents and explanations to NVIDIA's servers; they can be switched off with one setting. In the tests NVIDIA's content safety model caught a made-up threat, but its jailbreak detector did not catch the hidden instruction that the existing input rail catches. What it does, how it was set up and tested, and its limits are in [docs/NVIDIA_SAFETY.md](docs/NVIDIA_SAFETY.md).
